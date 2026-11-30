@@ -64,7 +64,10 @@ impl Cli {
             }
             "update" | "upgrade" => Some(Self::update_binary()),
             "version" | "-v" | "--version" => {
-                println!("{} (Agent Account Manager)", "aam v1.0.4".cyan().bold());
+                println!(
+                    "{} (Agent Account Manager)",
+                    format!("aam v{}", env!("CARGO_PKG_VERSION")).cyan().bold()
+                );
                 Some(Ok(()))
             }
             "help" | "--help" | "-h" => {
@@ -1612,16 +1615,16 @@ fi
         );
         if show_plan {
             println!(
-                "{:<4} {:<12} {:<7} {:<34} {}",
+                "{:<4} {:<12} {:<8} {:<34} {}",
                 format!("{:<4}", "#").cyan().bold(),
                 format!("{:<12}", "Trạng thái").cyan().bold(),
-                format!("{:<7}", "Gói").cyan().bold(),
+                format!("{:<8}", "Gói").cyan().bold(),
                 format!("{:<34}", "Email").cyan().bold(),
                 "Chi tiết".cyan().bold()
             );
             println!(
                 "{}",
-                format!("{:-<4} {:-<12} {:-<7} {:-<34} {:-<width$}", "", "", "", "", "", width = detail_width).dark_grey()
+                format!("{:-<4} {:-<12} {:-<8} {:-<34} {:-<width$}", "", "", "", "", "", width = detail_width).dark_grey()
             );
         } else {
             println!(
@@ -1856,7 +1859,7 @@ fi
 
             if show_plan {
                 let short_plan = acc.short_plan_label();
-                let padded_plan = format!("{:<7}", Self::truncate_str(&short_plan, 6));
+                let padded_plan = format!("{:<8}", Self::truncate_str(&short_plan, 7));
                 let plan_col = match short_plan.as_str() {
                     "Ultra" => padded_plan.magenta().bold().to_string(),
                     "Pro" => padded_plan.cyan().bold().to_string(),

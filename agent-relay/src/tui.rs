@@ -819,7 +819,7 @@ fn render_accounts_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
         vec![
             Constraint::Length(3),
             Constraint::Min(20),
-            Constraint::Length(7),
+            Constraint::Length(8),
             Constraint::Length(23),
             Constraint::Length(14),
         ]

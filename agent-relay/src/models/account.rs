@@ -182,6 +182,8 @@ pub fn format_short_plan_name(plan: &str) -> String {
         "Ent".to_string()
     } else if lower.contains("standard") {
         "Std".to_string()
+    } else if lower.contains("starter") {
+        "Starter".to_string()
     } else if lower.contains("free") {
         "Free".to_string()
     } else {
@@ -708,6 +710,7 @@ mod tests {
         assert_eq!(format_short_plan_name("Google AI Plus"), "Plus");
         assert_eq!(format_short_plan_name("Free"), "Free");
         assert_eq!(format_short_plan_name("Standard"), "Std");
+        assert_eq!(format_short_plan_name("Antigravity Starter Quota"), "Starter");
         assert_eq!(format_short_plan_name("Enterprise"), "Ent");
         assert_eq!(format_short_plan_name(""), "--");
     }
