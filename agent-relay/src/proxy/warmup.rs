@@ -1,28 +1,83 @@
 use crate::models::Account;
+use crate::proxy::model_detector::TargetModelCategory;
+use crate::proxy::quota::QuotaFetcher;
 use crate::proxy::selection::Agent;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Duration, Utc};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde_json::json;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration as StdDuration, Instant};
+
+const ANTIGRAVITY_CLI_USER_AGENT: &str =
+    "antigravity/cli/1.4.0 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)";
+const STATIC_ANTIGRAVITY_WARMUP_MODELS: &[&str] = &[
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash-low",
+    "gemini-3-flash",
+];
+const DISCOVERED_MODEL_TTL: StdDuration = StdDuration::from_secs(6 * 3600);
+
+static DISCOVERED_WARMUP_MODEL: OnceLock<RwLock<Option<(String, Instant)>>> = OnceLock::new();
+
+fn cached_discovered_model() -> Option<String> {
+    let lock = DISCOVERED_WARMUP_MODEL.get_or_init(|| RwLock::new(None));
+    let guard = lock.read().ok()?;
+    let (model, cached_at) = guard.as_ref()?;
+    if cached_at.elapsed() < DISCOVERED_MODEL_TTL {
+        Some(model.clone())
+    } else {
+        None
+    }
+}
+
+fn store_discovered_model(model: String) {
+    let lock = DISCOVERED_WARMUP_MODEL.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some((model, Instant::now()));
+    }
+}
+
+enum WarmupAttempt {
+    Succeeded,
+    AuthFailed(String),
+    ModelUnsupported(String),
+    OtherError(String),
+}
 
 pub struct WarmupService;
 
 impl WarmupService {
     /// Kiểm tra tài khoản Antigravity có đủ điều kiện kích hoạt đếm ngược 5 giờ hay không:
-    /// - Hạn ngạch 5 giờ đang ở mức 100%
+    /// - Không có lỗi xác thực/quota đang tồn tại
+    /// - Nhóm Gemini có cửa sổ 5 giờ thực sự (bỏ qua tài khoản chỉ có hạn ngạch tuần)
     /// - Hạn ngạch tuần vẫn còn (> 0%)
-    /// - Chưa từng được kích hoạt trong vòng 5 giờ qua
+    /// - Hạn ngạch 5 giờ đang ở mức 100% và CHƯA bắt đầu đếm ngược thực sự
+    /// - Chưa từng được kích hoạt thành công trong vòng 5 giờ qua
     pub fn is_antigravity_eligible(account: &Account, now: DateTime<Utc>) -> bool {
-        // Hạn ngạch tuần phải còn (> 0%)
-        if !account.has_available_weekly_quota_for_category(
-            crate::proxy::model_detector::TargetModelCategory::Gemini,
-        ) {
+        if account.last_error.is_some() {
             return false;
         }
 
-        // Hạn ngạch 5 giờ phải đạt 100%
-        let five_h_quota = account.get_gemini_5h_quota();
-        if five_h_quota < 100.0 {
+        // Hạn ngạch tuần phải còn (> 0%)
+        if !account.has_available_weekly_quota_for_category(TargetModelCategory::Gemini) {
+            return false;
+        }
+
+        // Chỉ warmup khi nhóm Gemini có bucket 5h thực sự
+        let Some(gemini_group) = account.find_quota_group_for_category(TargetModelCategory::Gemini)
+        else {
+            return false;
+        };
+        let Some(five_h_bucket) = gemini_group.get_explicit_5h_bucket() else {
+            return false;
+        };
+
+        // Hạn ngạch 5 giờ phải đạt 100% và chưa đang đếm ngược
+        if five_h_bucket.effective_percentage() < 100.0 {
+            return false;
+        }
+        if five_h_bucket.is_actively_counting_down_5h(now) {
             return false;
         }
 
@@ -36,12 +91,12 @@ impl WarmupService {
         true
     }
 
-    /// Gửi câu hỏi đơn giản qua API Google Cloud Code để kích hoạt cửa sổ 5 giờ bắt đầu đếm ngược.
-    pub async fn warmup_antigravity(
+    async fn try_antigravity_model(
         client: &Client,
         access_token: &str,
+        model: &str,
         email: &str,
-    ) -> Result<()> {
+    ) -> WarmupAttempt {
         let endpoints = [
             "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
             "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
@@ -49,40 +104,127 @@ impl WarmupService {
 
         let payload = json!({
             "project": "aicode-consumers",
-            "model": "gemini-3.6-flash-high",
+            "model": model,
             "request": {
                 "contents": [
                     {
                         "role": "user",
                         "parts": [{"text": "ping"}]
                     }
-                ]
+                ],
+                "generationConfig": {
+                    "maxOutputTokens": 1
+                }
             }
         });
+
+        let mut last_err = String::new();
+        let mut saw_model_unsupported = false;
 
         for url in endpoints {
             let res = client
                 .post(url)
                 .bearer_auth(access_token)
                 .header("Content-Type", "application/json")
-                .header("User-Agent", "Antigravity/1.0.0")
-                .timeout(std::time::Duration::from_secs(15))
+                .header("User-Agent", ANTIGRAVITY_CLI_USER_AGENT)
+                .timeout(StdDuration::from_secs(12))
                 .json(&payload)
                 .send()
                 .await;
 
-            if let Ok(resp) = res {
-                if resp.status().is_success() {
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    // Đọc phản hồi SSE để máy chủ hoàn tất và ghi nhận điểm neo cửa sổ 5 giờ
+                    let _ = tokio::time::timeout(StdDuration::from_secs(10), resp.bytes()).await;
                     tracing::info!(
-                        "[Warmup] Đã kích hoạt bộ đếm 5 giờ cho tài khoản Antigravity ({}) qua mô hình gemini-3.6-flash-high",
-                        email
+                        "[Warmup] Đã kích hoạt bộ đếm 5 giờ cho tài khoản Antigravity ({}) qua mô hình {}",
+                        email,
+                        model
                     );
-                    return Ok(());
+                    return WarmupAttempt::Succeeded;
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let snippet: String = body.chars().take(180).collect();
+                    last_err = format!("HTTP {} ({}): {}", status.as_u16(), model, snippet);
+                    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                        return WarmupAttempt::AuthFailed(last_err);
+                    }
+                    if matches!(status, StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST) {
+                        saw_model_unsupported = true;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    last_err = format!("Lỗi kết nối ({}): {}", model, err);
                 }
             }
         }
 
-        bail!("Không thể gửi yêu cầu kích hoạt 5 giờ cho tài khoản Antigravity: {}", email)
+        if saw_model_unsupported {
+            WarmupAttempt::ModelUnsupported(last_err)
+        } else {
+            WarmupAttempt::OtherError(last_err)
+        }
+    }
+
+    /// Gửi yêu cầu 1 token siêu nhẹ qua API Google Cloud Code để kích hoạt cửa sổ 5 giờ bắt đầu đếm ngược.
+    pub async fn warmup_antigravity(
+        client: &Client,
+        access_token: &str,
+        email: &str,
+    ) -> Result<()> {
+        let mut models_to_try: Vec<String> = Vec::new();
+        if let Some(cached) = cached_discovered_model() {
+            models_to_try.push(cached);
+        }
+        for &m in STATIC_ANTIGRAVITY_WARMUP_MODELS {
+            if !models_to_try.iter().any(|existing| existing == m) {
+                models_to_try.push(m.to_string());
+            }
+        }
+
+        let mut last_err = String::new();
+        let mut needs_discovery = false;
+
+        for model in &models_to_try {
+            match Self::try_antigravity_model(client, access_token, model, email).await {
+                WarmupAttempt::Succeeded => return Ok(()),
+                WarmupAttempt::AuthFailed(err) => {
+                    bail!("Warmup Antigravity bị từ chối xác thực ({}): {}", email, err);
+                }
+                WarmupAttempt::ModelUnsupported(err) => {
+                    needs_discovery = true;
+                    last_err = err;
+                }
+                WarmupAttempt::OtherError(err) => {
+                    last_err = err;
+                }
+            }
+        }
+
+        // Nếu toàn bộ mô hình tĩnh bị Google thay tên/gỡ bỏ -> tự dò mô hình siêu nhẹ mới 1 lần và lưu cache
+        if needs_discovery {
+            if let Some(discovered) =
+                QuotaFetcher::discover_lightweight_gemini_model(client, access_token).await
+            {
+                if !models_to_try.iter().any(|m| m == &discovered) {
+                    if let WarmupAttempt::Succeeded =
+                        Self::try_antigravity_model(client, access_token, &discovered, email).await
+                    {
+                        store_discovered_model(discovered);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        bail!(
+            "Không thể gửi yêu cầu kích hoạt 5 giờ cho tài khoản Antigravity ({}): {}",
+            email,
+            last_err
+        )
     }
 
     /// Kiểm tra tài khoản Codex hoặc Claude có đủ điều kiện kích hoạt đếm ngược 5 giờ hay không:
@@ -298,6 +440,29 @@ mod tests {
         // Ineligible when weekly quota is 0%
         acc.quota_groups[0].buckets[0].remaining_percentage = 100.0;
         acc.quota_groups[0].buckets[1].remaining_percentage = 0.0;
+        assert!(!WarmupService::is_antigravity_eligible(&acc, now));
+
+        // Eligible when 5h bucket has rolling placeholder (now + 5h)
+        acc.quota_groups[0].buckets[1].remaining_percentage = 80.0;
+        acc.quota_groups[0].buckets[0].reset_time = Some((now + Duration::hours(5)).to_rfc3339());
+        assert!(WarmupService::is_antigravity_eligible(&acc, now));
+
+        // Ineligible when 5h bucket is already actively counting down (e.g. 4h remaining)
+        acc.quota_groups[0].buckets[0].reset_time = Some((now + Duration::hours(4)).to_rfc3339());
+        assert!(!WarmupService::is_antigravity_eligible(&acc, now));
+
+        // Ineligible when account has active error
+        acc.quota_groups[0].buckets[0].reset_time = None;
+        acc.last_error = Some("Token hết hạn".into());
+        assert!(!WarmupService::is_antigravity_eligible(&acc, now));
+
+        // Ineligible for weekly-only Gemini accounts (no explicit 5h bucket)
+        acc.last_error = None;
+        acc.quota_groups[0].buckets = vec![QuotaBucketInfo {
+            window: "weekly".into(),
+            remaining_percentage: 100.0,
+            reset_time: Some((now + Duration::days(7)).to_rfc3339()),
+        }];
         assert!(!WarmupService::is_antigravity_eligible(&acc, now));
     }
 }

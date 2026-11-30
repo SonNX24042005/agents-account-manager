@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::models::account::{QuotaBucketInfo, QuotaGroupInfo};
+use crate::models::account::{format_short_plan_name, QuotaBucketInfo, QuotaGroupInfo};
 use crate::proxy::selection::Agent;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -14,6 +14,8 @@ pub struct PublicAccountDto {
     pub email: String,
     pub expires_at: DateTime<Utc>,
     pub custom_label: Option<String>,
+    #[serde(default)]
+    pub plan_name: Option<String>,
     pub quota_percentage: Option<f64>,
     pub checked_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
@@ -47,6 +49,8 @@ pub struct UnifiedAccountDto {
     pub id: String,
     pub agent: Agent,
     pub email: String,
+    #[serde(default)]
+    pub plan_name: Option<String>,
     pub is_active: bool,
     pub quota_percentage: Option<f64>,
     pub quota_groups: Vec<QuotaGroupInfo>,
@@ -56,34 +60,158 @@ pub struct UnifiedAccountDto {
 }
 
 impl UnifiedAccountDto {
+    pub fn short_plan_label(&self) -> String {
+        self.plan_name
+            .as_deref()
+            .map(format_short_plan_name)
+            .unwrap_or_else(|| "--".to_string())
+    }
+
+    pub fn primary_quota_group(&self, prefer_claude_gpt: bool) -> Option<&QuotaGroupInfo> {
+        if self.agent == Agent::Antigravity {
+            if prefer_claude_gpt {
+                self.quota_groups
+                    .iter()
+                    .find(|g| {
+                        let lower = g.name.to_lowercase();
+                        lower.contains("claude") || lower.contains("gpt")
+                    })
+                    .or_else(|| self.quota_groups.first())
+            } else {
+                self.quota_groups
+                    .iter()
+                    .find(|g| g.name.to_lowercase().contains("gemini"))
+                    .or_else(|| self.quota_groups.first())
+            }
+        } else {
+            self.quota_groups.first()
+        }
+    }
+
+    /// Trả về bộ đếm ngược khớp đúng với hạn ngạch chính (ưu tiên cửa sổ 5h; chỉ fallback sang Tuần nếu Tuần cạn hoặc không có 5h).
+    #[allow(dead_code)]
     pub fn primary_reset_countdown(&self) -> Option<String> {
+        let now = Utc::now();
+        let group = self.primary_quota_group(false);
+
+        if let Some(g) = group {
+            // Nếu hạn ngạch tuần đã cạn (0%), ưu tiên thời gian hồi của tuần vì tuần là nút thắt
+            if let Some(wk) = g.get_weekly_bucket() {
+                if wk.effective_percentage() <= 0.0 {
+                    if let Some(cd) = wk.reset_countdown().filter(|cd| cd != "đã đến giờ") {
+                        return Some(cd);
+                    }
+                }
+            }
+            // Ưu tiên đếm ngược của cửa sổ 5h nếu có
+            if let Some(b5h) = g.get_explicit_5h_bucket() {
+                if let Some(cd) = b5h.reset_countdown().filter(|cd| cd != "đã đến giờ") {
+                    return Some(cd);
+                }
+            }
+            // Nếu chỉ có tuần (tài khoản không có bucket 5h), trả về đếm ngược tuần khi đã dùng (< 100%)
+            if let Some(wk) = g.get_weekly_bucket() {
+                if wk.effective_percentage() < 100.0 {
+                    if let Some(cd) = wk.reset_countdown().filter(|cd| cd != "đã đến giờ") {
+                        return Some(cd);
+                    }
+                }
+            }
+        }
+
+        // Fallback quét qua các bucket còn lại (ưu tiên 5h đang đếm ngược)
         let mut best: Option<(&QuotaBucketInfo, String)> = None;
         for group in &self.quota_groups {
             for bucket in &group.buckets {
-                if let Some(cd) = bucket.reset_countdown() {
-                    if cd == "đã đến giờ" {
-                        continue;
-                    }
-                    match best {
-                        None => best = Some((bucket, cd)),
-                        Some((prev_bucket, _)) => {
-                            let curr_pct = bucket.effective_percentage();
-                            let prev_pct = prev_bucket.effective_percentage();
-                            if curr_pct < prev_pct {
-                                best = Some((bucket, cd));
-                            } else if (curr_pct - prev_pct).abs() < f64::EPSILON {
-                                if let (Some(ref r_curr), Some(ref r_prev)) = (&bucket.reset_time, &prev_bucket.reset_time) {
-                                    if r_curr < r_prev {
-                                        best = Some((bucket, cd));
-                                    }
-                                }
-                            }
+                let Some(cd) = bucket.reset_countdown().filter(|cd| cd != "đã đến giờ") else {
+                    continue;
+                };
+                if bucket.is_5h() && bucket.is_actively_counting_down_5h(now) {
+                    return Some(cd);
+                }
+                match best {
+                    None => best = Some((bucket, cd)),
+                    Some((prev_bucket, _)) => {
+                        let curr_is_5h = bucket.is_5h();
+                        let prev_is_5h = prev_bucket.is_5h();
+                        if curr_is_5h && !prev_is_5h {
+                            best = Some((bucket, cd));
+                        } else if curr_is_5h == prev_is_5h
+                            && bucket.effective_percentage() < prev_bucket.effective_percentage()
+                        {
+                            best = Some((bucket, cd));
                         }
                     }
                 }
             }
         }
         best.map(|(_, cd)| cd)
+    }
+
+    /// Định dạng chuỗi hạn ngạch gọn gàng và logic cho bảng TUI/CLI:
+    /// - Có cả 5h và Tuần: `97% (3h07m) · T:59%` hoặc `100% · T:32%`
+    /// - Chỉ có Tuần: `T:100%` hoặc `T:61% (2d)`
+    /// - Chỉ có 5h: `76% (1h10m)`
+    pub fn format_compact_quota(&self, prefer_claude_gpt: bool) -> String {
+        if self.error.is_some() && self.quota_percentage.is_none() {
+            return "--".to_string();
+        }
+
+        let now = Utc::now();
+        if let Some(group) = self.primary_quota_group(prefer_claude_gpt) {
+            let b5h = group.get_explicit_5h_bucket();
+            let bwk = group.get_weekly_bucket();
+
+            match (b5h, bwk) {
+                (Some(b5), Some(bw)) => {
+                    let pct_5h = b5.effective_percentage();
+                    let pct_wk = bw.effective_percentage();
+
+                    if pct_wk <= 0.0 {
+                        if let Some(cd_wk) = bw.compact_reset_countdown() {
+                            return format!("0% · T:0% ({})", cd_wk);
+                        }
+                        return "0% · T:0%".to_string();
+                    }
+
+                    let show_5h_cd = pct_5h < 100.0 || b5.is_actively_counting_down_5h(now);
+                    let cd_part = if show_5h_cd {
+                        b5.compact_reset_countdown()
+                            .map(|cd| format!(" ({})", cd))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    return format!("{:.0}%{} · T:{:.0}%", pct_5h, cd_part, pct_wk);
+                }
+                (Some(b5), None) => {
+                    let pct_5h = b5.effective_percentage();
+                    let show_5h_cd = pct_5h < 100.0 || b5.is_actively_counting_down_5h(now);
+                    if show_5h_cd {
+                        if let Some(cd) = b5.compact_reset_countdown() {
+                            return format!("{:.0}% ({})", pct_5h, cd);
+                        }
+                    }
+                    return format!("{:.0}%", pct_5h);
+                }
+                (None, Some(bw)) => {
+                    let pct_wk = bw.effective_percentage();
+                    if pct_wk < 100.0 {
+                        if let Some(cd) = bw.compact_reset_countdown() {
+                            return format!("T:{:.0}% ({})", pct_wk, cd);
+                        }
+                    }
+                    return format!("T:{:.0}%", pct_wk);
+                }
+                (None, None) => {}
+            }
+        }
+
+        if let Some(q) = self.quota_percentage {
+            format!("{:.0}%", q.clamp(0.0, 100.0))
+        } else {
+            "--".to_string()
+        }
     }
 }
 
@@ -265,6 +393,7 @@ impl ApiClient {
                             id: a.id,
                             agent: Agent::Antigravity,
                             email: a.email,
+                            plan_name: a.plan_name,
                             is_active: a.is_active,
                             quota_percentage: a.quota_percentage,
                             quota_groups: a.quota_groups,
@@ -311,6 +440,7 @@ impl ApiClient {
                             id: a.id,
                             agent: native_agent,
                             email: a.email,
+                            plan_name: None,
                             is_active: a.is_active,
                             quota_percentage: effective_quota,
                             quota_groups: a.quota_groups,
@@ -810,6 +940,7 @@ mod tests {
             id: "test-id".to_string(),
             agent: Agent::Antigravity,
             email: "test@example.com".to_string(),
+            plan_name: Some("Google AI Ultra".to_string()),
             is_active: true,
             quota_percentage: Some(100.0),
             quota_groups: vec![QuotaGroupInfo {
@@ -826,6 +957,7 @@ mod tests {
         };
 
         assert_eq!(dto.primary_reset_countdown(), Some("~3h 20m".to_string()));
+        assert_eq!(dto.short_plan_label(), "Ultra");
     }
 
     #[test]
@@ -835,6 +967,7 @@ mod tests {
             id: "test-id".to_string(),
             agent: Agent::Antigravity,
             email: "test@example.com".to_string(),
+            plan_name: None,
             is_active: true,
             quota_percentage: Some(100.0),
             quota_groups: vec![QuotaGroupInfo {
@@ -861,6 +994,7 @@ mod tests {
             id: "test-id".to_string(),
             agent: Agent::Antigravity,
             email: "test@example.com".to_string(),
+            plan_name: None,
             is_active: true,
             quota_percentage: Some(80.0),
             quota_groups: vec![QuotaGroupInfo {
@@ -884,5 +1018,54 @@ mod tests {
         };
 
         assert_eq!(dto.primary_reset_countdown(), Some("~3h 20m".to_string()));
+    }
+
+    #[test]
+    fn test_format_compact_quota_avoids_mixing_5h_and_weekly_timers() {
+        let now = Utc::now();
+        let dto = UnifiedAccountDto {
+            id: "test-id".to_string(),
+            agent: Agent::Antigravity,
+            email: "ultra@example.com".to_string(),
+            plan_name: Some("Google AI Ultra".to_string()),
+            is_active: true,
+            quota_percentage: Some(99.0),
+            quota_groups: vec![QuotaGroupInfo {
+                name: "Gemini Models".to_string(),
+                buckets: vec![
+                    QuotaBucketInfo {
+                        window: "weekly".to_string(),
+                        remaining_percentage: 61.0,
+                        reset_time: Some((now + Duration::hours(50)).to_rfc3339()),
+                    },
+                    QuotaBucketInfo {
+                        window: "5h".to_string(),
+                        remaining_percentage: 99.0,
+                        reset_time: Some((now + Duration::minutes(193)).to_rfc3339()),
+                    },
+                ],
+            }],
+            checked_at: Some(now),
+            status: "Đang hoạt động".to_string(),
+            error: None,
+        };
+
+        // Must show 5h countdown (~3h 13m), NOT weekly (~2d)!
+        assert_eq!(dto.primary_reset_countdown(), Some("~3h 13m".to_string()));
+        assert_eq!(dto.format_compact_quota(false), "99% (3h13m) · T:61%");
+
+        // Weekly-only free account at 100% -> compact "T:100%"
+        let weekly_only = UnifiedAccountDto {
+            quota_groups: vec![QuotaGroupInfo {
+                name: "Gemini Models".to_string(),
+                buckets: vec![QuotaBucketInfo {
+                    window: "weekly".to_string(),
+                    remaining_percentage: 100.0,
+                    reset_time: Some((now + Duration::days(7)).to_rfc3339()),
+                }],
+            }],
+            ..dto.clone()
+        };
+        assert_eq!(weekly_only.format_compact_quota(false), "T:100%");
     }
 }

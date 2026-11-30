@@ -102,6 +102,7 @@ struct PublicAccount {
     email: String,
     expires_at: chrono::DateTime<chrono::Utc>,
     custom_label: Option<String>,
+    plan_name: Option<String>,
     quota_percentage: Option<f64>,
     checked_at: Option<chrono::DateTime<chrono::Utc>>,
     error: Option<String>,
@@ -112,16 +113,19 @@ struct PublicAccount {
 
 impl From<&Account> for PublicAccount {
     fn from(account: &Account) -> Self {
+        let fresh = account.has_fresh_quota();
+        let error = account.last_error.clone().or_else(|| {
+            (!fresh).then(|| "Quota chưa có hoặc cần làm mới".into())
+        });
         Self {
             id: account.id.clone(),
             email: account.email.clone(),
             expires_at: account.expires_at,
             custom_label: account.custom_label.clone(),
-            quota_percentage: account
-                .has_fresh_quota()
-                .then_some(account.quota_percentage),
+            plan_name: account.plan_name.clone(),
+            quota_percentage: fresh.then_some(account.quota_percentage),
             checked_at: account.quota_checked_at,
-            error: (!account.has_fresh_quota()).then(|| "Quota chưa có hoặc cần làm mới".into()),
+            error,
             quota_groups: account.quota_groups.clone(),
             is_active: account.is_active,
             rate_limit_until: account.rate_limit_until,
@@ -489,7 +493,7 @@ async fn handle_agent_refresh(
     Json(query): Json<AgentQuery>,
 ) -> Response {
     if query.agent == Agent::Antigravity {
-        spawn_quota_refresh(&state);
+        spawn_quota_refresh(&state, true);
     } else {
         spawn_native_refresh(&state);
     }
@@ -788,7 +792,7 @@ async fn handle_add_account(
             .into_response();
     }
 
-    spawn_quota_refresh(&state);
+    spawn_quota_refresh(&state, false);
 
     (
         StatusCode::OK,
@@ -1091,7 +1095,7 @@ async fn handle_oauth_callback(
                 );
             }
 
-            spawn_quota_refresh(&state);
+            spawn_quota_refresh(&state, false);
 
             let nonce = random_urlsafe(24);
             secure_html_response(render_oauth_success_html(&email, &nonce), &nonce)
@@ -1233,7 +1237,7 @@ fn is_valid_email(email: &str) -> bool {
     !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
 }
 
-fn spawn_quota_refresh(state: &AppState) {
+fn spawn_quota_refresh(state: &AppState, force: bool) {
     let Ok(permit) = state.refresh_gate.clone().try_acquire_owned() else {
         tracing::debug!("[TokenManager] Quota refresh already running; skipped duplicate task");
         return;
@@ -1242,7 +1246,11 @@ fn spawn_quota_refresh(state: &AppState) {
     let client = state.http_client.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        token_manager.refresh_quotas(&client).await;
+        if force {
+            token_manager.force_refresh_quotas(&client).await;
+        } else {
+            token_manager.refresh_quotas(&client).await;
+        }
         let _ = token_manager.auto_select_if_enabled().await;
     });
 }

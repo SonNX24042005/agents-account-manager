@@ -1350,16 +1350,16 @@ fi
         });
 
         println!(
-            "{:<13} {:<7} {:<36} {:<16} {:<12}",
+            "{:<13} {:<7} {:<36} {:<24} {:<12}",
             format!("{:<13}", "Agent").cyan().bold(),
             format!("{:<7}", "Số TK").cyan().bold(),
             format!("{:<36}", "Tài khoản đang dùng").cyan().bold(),
-            format!("{:<16}", "Hạn ngạch").cyan().bold(),
+            format!("{:<24}", "Hạn ngạch").cyan().bold(),
             format!("{:<12}", "Tự động chọn").cyan().bold()
         );
         println!(
             "{}",
-            format!("{:-<13} {:-<7} {:-<36} {:-<16} {:-<12}", "", "", "", "", "").dark_grey()
+            format!("{:-<13} {:-<7} {:-<36} {:-<24} {:-<12}", "", "", "", "", "").dark_grey()
         );
 
         // Antigravity
@@ -1367,16 +1367,21 @@ fi
             let count = anti_accs.len().to_string();
             let active = anti_accs.iter().find(|a| a.is_active);
             let active_str = if let Some(a) = active {
-                format!("{:<36}", Self::truncate_str(&a.email, 35)).white()
+                let label = if let Some(ref plan) = a.plan_name {
+                    format!("{} [{}]", a.email, crate::models::account::format_short_plan_name(plan))
+                } else {
+                    a.email.clone()
+                };
+                format!("{:<36}", Self::truncate_str(&label, 35)).white()
             } else if anti_accs.is_empty() {
                 format!("{:<36}", "(Chưa có tài khoản)").dark_grey()
             } else {
                 format!("{:<36}", "(Chưa chọn)").dark_grey()
             };
             let quota_str = if let Some(a) = active {
-                Self::format_quota_cell(a.quota_percentage, a.primary_reset_countdown().as_deref(), 16)
+                Self::format_compact_quota_cell(a, 24)
             } else {
-                format!("{:<16}", "--").dark_grey().to_string()
+                format!("{:<24}", "--").dark_grey().to_string()
             };
             let auto_str = if flags.antigravity {
                 format!("{:<12}", "Bật").green()
@@ -1405,9 +1410,9 @@ fi
                 format!("{:<36}", "(Chưa chọn)").dark_grey()
             };
             let quota_str = if let Some(a) = active {
-                Self::format_quota_cell(a.quota_percentage, a.primary_reset_countdown().as_deref(), 16)
+                Self::format_compact_quota_cell(a, 24)
             } else {
-                format!("{:<16}", "--").dark_grey().to_string()
+                format!("{:<24}", "--").dark_grey().to_string()
             };
             let auto_str = if flags.codex {
                 format!("{:<12}", "Bật").green()
@@ -1436,9 +1441,9 @@ fi
                 format!("{:<36}", "(Chưa chọn)").dark_grey()
             };
             let quota_str = if let Some(a) = active {
-                Self::format_quota_cell(a.quota_percentage, a.primary_reset_countdown().as_deref(), 16)
+                Self::format_compact_quota_cell(a, 24)
             } else {
-                format!("{:<16}", "--").dark_grey().to_string()
+                format!("{:<24}", "--").dark_grey().to_string()
             };
             let auto_str = if flags.claude {
                 format!("{:<12}", "Bật").green()
@@ -1589,7 +1594,8 @@ fi
             return;
         }
 
-        let detail_width = if agent == Agent::Antigravity { 62 } else { 46 };
+        let show_plan = agent == Agent::Antigravity;
+        let detail_width = if show_plan { 62 } else { 46 };
 
         let active_text = if active_count > 0 {
             format!("{} đang hoạt động", active_count).green().to_string()
@@ -1604,18 +1610,34 @@ fi
             active_text,
             "===".dark_grey()
         );
-        println!(
-            "{:<4} {:<12} {:<36} {}",
-            format!("{:<4}", "#").cyan().bold(),
-            format!("{:<12}", "Trạng thái").cyan().bold(),
-            format!("{:<36}", "Email").cyan().bold(),
-            "Chi tiết".cyan().bold()
-        );
-        println!(
-            "{}",
-            format!("{:-<4} {:-<12} {:-<36} {:-<width$}", "", "", "", "", width = detail_width).dark_grey()
-        );
+        if show_plan {
+            println!(
+                "{:<4} {:<12} {:<7} {:<34} {}",
+                format!("{:<4}", "#").cyan().bold(),
+                format!("{:<12}", "Trạng thái").cyan().bold(),
+                format!("{:<7}", "Gói").cyan().bold(),
+                format!("{:<34}", "Email").cyan().bold(),
+                "Chi tiết".cyan().bold()
+            );
+            println!(
+                "{}",
+                format!("{:-<4} {:-<12} {:-<7} {:-<34} {:-<width$}", "", "", "", "", "", width = detail_width).dark_grey()
+            );
+        } else {
+            println!(
+                "{:<4} {:<12} {:<36} {}",
+                format!("{:<4}", "#").cyan().bold(),
+                format!("{:<12}", "Trạng thái").cyan().bold(),
+                format!("{:<36}", "Email").cyan().bold(),
+                "Chi tiết".cyan().bold()
+            );
+            println!(
+                "{}",
+                format!("{:-<4} {:-<12} {:-<36} {:-<width$}", "", "", "", "", width = detail_width).dark_grey()
+            );
+        }
 
+        let now = chrono::Utc::now();
         for (idx, acc) in accounts.iter().enumerate() {
             let num = format!("[{:>2}]", idx + 1);
             let num_col = format!("{:<4}", num).dark_grey();
@@ -1631,14 +1653,71 @@ fi
                 format!("{:<12}", "- Sẵn sàng").dark_grey()
             };
 
-            let email_display = Self::truncate_str(&acc.email, 35);
+            let email_width = if show_plan { 34 } else { 36 };
+            let email_display = Self::truncate_str(&acc.email, email_width - 1);
             let email_col = if acc.is_active {
-                format!("{:<36}", email_display).white().bold()
+                format!("{:<width$}", email_display, width = email_width).white().bold()
             } else {
-                format!("{:<36}", email_display).white()
+                format!("{:<width$}", email_display, width = email_width).white()
             };
 
-            let detail_str = if acc.quota_groups.len() > 1 {
+            let detail_str = if let Some(ref err_msg) = acc.error {
+                if acc.quota_percentage.is_none() {
+                    Self::truncate_str(err_msg, detail_width - 1).red().to_string()
+                } else if acc.quota_groups.len() > 1 {
+                    let mut group_parts = Vec::new();
+                    for group in &acc.quota_groups {
+                        let grp_rank = if group.name.to_lowercase().contains("gemini") {
+                            0
+                        } else if group.name.to_lowercase().contains("claude") {
+                            1
+                        } else {
+                            2
+                        };
+                        let grp_label = if group.name.to_lowercase().contains("gemini") {
+                            "Gem"
+                        } else if group.name.to_lowercase().contains("claude") {
+                            "Claude"
+                        } else {
+                            &group.name
+                        };
+                        let mut sorted_buckets = group.buckets.clone();
+                        sorted_buckets.sort_by_key(|b| {
+                            if b.is_5h() {
+                                0
+                            } else if b.is_weekly() {
+                                1
+                            } else {
+                                2
+                            }
+                        });
+                        let bucket_texts: Vec<String> = sorted_buckets
+                            .iter()
+                            .map(|b| {
+                                let pct = b.effective_percentage();
+                                let win_prefix = if b.is_5h() {
+                                    "5h "
+                                } else if b.is_weekly() {
+                                    "T:"
+                                } else {
+                                    ""
+                                };
+                                format!("{}{:.0}%", win_prefix, pct).dark_grey().to_string()
+                            })
+                            .collect();
+                        if !bucket_texts.is_empty() {
+                            let sep = " · ".dark_grey().to_string();
+                            group_parts.push((grp_rank, format!("{}: {}", grp_label.cyan(), bucket_texts.join(&sep))));
+                        }
+                    }
+                    group_parts.sort_by_key(|(rank, _)| *rank);
+                    let group_texts: Vec<String> = group_parts.into_iter().map(|(_, text)| text).collect();
+                    let sep = " | ".dark_grey().to_string();
+                    format!("{} ({})", group_texts.join(&sep), Self::truncate_str(err_msg, 24).red())
+                } else {
+                    Self::truncate_str(err_msg, detail_width - 1).red().to_string()
+                }
+            } else if acc.quota_groups.len() > 1 {
                 let mut group_parts = Vec::new();
                 for group in &acc.quota_groups {
                     let grp_rank = if group.name.to_lowercase().contains("gemini") {
@@ -1671,6 +1750,13 @@ fi
                         .iter()
                         .map(|b| {
                             let pct = b.effective_percentage();
+                            let win_prefix = if b.is_5h() {
+                                "5h "
+                            } else if b.is_weekly() {
+                                "T:"
+                            } else {
+                                ""
+                            };
                             let pct_text = format!("{:.0}%", pct);
                             let pct_colored = if pct >= 70.0 {
                                 pct_text.green().to_string()
@@ -1679,12 +1765,15 @@ fi
                             } else {
                                 pct_text.red().to_string()
                             };
-                            let reset_suffix = b
-                                .reset_countdown()
-                                .filter(|cd| cd != "đã đến giờ")
-                                .map(|cd| format!(" ({})", cd).dark_grey().to_string())
-                                .unwrap_or_default();
-                            format!("{}{}", pct_colored, reset_suffix)
+                            let show_cd = pct < 100.0 || b.is_actively_counting_down_5h(now);
+                            let reset_suffix = if show_cd {
+                                b.compact_reset_countdown()
+                                    .map(|cd| format!(" ({})", cd).dark_grey().to_string())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            format!("{}{}{}", win_prefix.dark_grey(), pct_colored, reset_suffix)
                         })
                         .collect();
 
@@ -1737,11 +1826,15 @@ fi
                             pct_text.red().to_string()
                         };
 
-                        let reset_suffix = bucket
-                            .reset_countdown()
-                            .filter(|cd| cd != "đã đến giờ")
-                            .map(|cd| format!(" ({})", cd).dark_grey().to_string())
-                            .unwrap_or_default();
+                        let show_cd = pct < 100.0 || bucket.is_actively_counting_down_5h(now);
+                        let reset_suffix = if show_cd {
+                            bucket
+                                .compact_reset_countdown()
+                                .map(|cd| format!(" ({})", cd).dark_grey().to_string())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
                         detail_parts.push((win_rank, format!("{}: {}{}", win.cyan(), pct_colored, reset_suffix)));
                     }
                 }
@@ -1761,7 +1854,19 @@ fi
                 }
             };
 
-            println!("{num_col} {status_col} {email_col} {detail_str}");
+            if show_plan {
+                let short_plan = acc.short_plan_label();
+                let padded_plan = format!("{:<7}", Self::truncate_str(&short_plan, 6));
+                let plan_col = match short_plan.as_str() {
+                    "Ultra" => padded_plan.magenta().bold().to_string(),
+                    "Pro" => padded_plan.cyan().bold().to_string(),
+                    "Plus" | "Std" | "Ent" => padded_plan.blue().to_string(),
+                    _ => padded_plan.dark_grey().to_string(),
+                };
+                println!("{num_col} {status_col} {plan_col} {email_col} {detail_str}");
+            } else {
+                println!("{num_col} {status_col} {email_col} {detail_str}");
+            }
         }
     }
 
@@ -1832,6 +1937,16 @@ fi
             matched.email.as_str().white().bold(),
             matched.agent.name().cyan()
         );
+        if matched.agent == Agent::Codex {
+            println!(
+                "{} Lưu ý: Máy chủ nền Codex đã được khởi động lại để áp dụng tài khoản mới.",
+                "•".cyan()
+            );
+            println!(
+                "{} Nếu đang mở phiên Codex CLI, vui lòng thoát và mở lại để kết nối tài khoản mới.",
+                "•".cyan()
+            );
+        }
         Ok(())
     }
 
@@ -2513,6 +2628,29 @@ fi
         }
     }
 
+    pub fn format_compact_quota_cell(account: &UnifiedAccountDto, width: usize) -> String {
+        let text = account.format_compact_quota(false);
+        let display_len = text.chars().count();
+        let pad = " ".repeat(width.saturating_sub(display_len));
+        if text == "--" {
+            return format!("{}{}", text.dark_grey(), pad);
+        }
+        let primary_pct = account
+            .primary_quota_group(false)
+            .map(|g| g.calculate_score(account.quota_percentage.unwrap_or(100.0)))
+            .or(account.quota_percentage)
+            .unwrap_or(100.0);
+        let styled = if primary_pct >= 70.0 {
+            text.green().to_string()
+        } else if primary_pct >= 30.0 {
+            text.yellow().to_string()
+        } else {
+            text.red().to_string()
+        };
+        format!("{}{}", styled, pad)
+    }
+
+    #[allow(dead_code)]
     pub fn format_quota_cell(quota: Option<f64>, countdown: Option<&str>, width: usize) -> String {
         if let Some(q) = quota {
             let pct_text = format!("{:.0}%", q);
@@ -2665,6 +2803,7 @@ mod tests {
                 id: "11112222-3333-4444-5555-666677778888".to_string(),
                 agent: Agent::Antigravity,
                 email: "alpha@gmail.com".to_string(),
+                plan_name: Some("Google AI Ultra".to_string()),
                 is_active: true,
                 quota_percentage: Some(90.0),
                 quota_groups: vec![],
@@ -2676,6 +2815,7 @@ mod tests {
                 id: "aaaa2222-3333-4444-5555-666677778888".to_string(),
                 agent: Agent::Codex,
                 email: "beta@company.com".to_string(),
+                plan_name: None,
                 is_active: false,
                 quota_percentage: Some(75.0),
                 quota_groups: vec![],

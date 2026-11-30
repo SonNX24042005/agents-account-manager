@@ -724,46 +724,56 @@ fn render_header(f: &mut Frame, area: Rect, app: &TuiApp) {
 fn render_main(f: &mut Frame, area: Rect, app: &mut TuiApp) {
     let main_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(area);
 
     render_accounts_table(f, main_chunks[0], app);
     render_account_detail(f, main_chunks[1], app);
 }
 
+fn plan_badge_style(short_plan: &str) -> Style {
+    match short_plan {
+        "Ultra" => Style::default()
+            .fg(Color::Magenta)
+            .add_modifier(Modifier::BOLD),
+        "Pro" => Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+        "Plus" | "Std" | "Ent" => Style::default().fg(Color::Blue),
+        "Free" => Style::default().fg(Color::DarkGray),
+        _ => Style::default().fg(Color::DarkGray),
+    }
+}
+
 fn render_accounts_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
-    let header_cells = ["", "Email", "Hạn ngạch", "Trạng thái", "ID"]
-        .into_iter()
-        .map(|h| {
-            ratatui::widgets::Cell::from(h).style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
+    let show_plan = app.current_agent == Agent::Antigravity;
+    let prefer_claude_gpt = show_plan
+        && app.preference.as_ref().is_some_and(|p| {
+            p.preference == "claude_gpt"
+                || (p.preference == "auto" && p.detected_category == "claude_gpt")
         });
+
+    let header_titles: Vec<&str> = if show_plan {
+        vec!["", "Email", "Gói", "Hạn ngạch", "Trạng thái"]
+    } else {
+        vec!["", "Email", "Hạn ngạch", "Trạng thái"]
+    };
+
+    let header_cells = header_titles.into_iter().map(|h| {
+        ratatui::widgets::Cell::from(h).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    });
     let header = Row::new(header_cells).height(1).bottom_margin(1);
 
     let rows: Vec<Row> = app
         .accounts
         .iter()
-        .enumerate()
-        .map(|(_idx, acc)| {
+        .map(|acc| {
             let active_marker = if acc.is_active { "* " } else { "  " };
-            let quota_str = if let Some(q) = acc.quota_percentage {
-                if let Some(cd) = acc.primary_reset_countdown() {
-                    format!("{:.0}% ({})", q, cd)
-                } else {
-                    format!("{:.0}%", q)
-                }
-            } else {
-                "--".to_string()
-            };
-
-            let short_id = if acc.id.len() > 8 {
-                &acc.id[..8]
-            } else {
-                &acc.id
-            };
+            let quota_str = acc.format_compact_quota(prefer_claude_gpt);
 
             let row_style = if acc.is_active {
                 Style::default()
@@ -775,14 +785,27 @@ fn render_accounts_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
                 Style::default().fg(Color::White)
             };
 
-            Row::new(vec![
-                ratatui::widgets::Cell::from(active_marker),
-                ratatui::widgets::Cell::from(acc.email.clone()),
-                ratatui::widgets::Cell::from(quota_str),
-                ratatui::widgets::Cell::from(acc.status.clone()),
-                ratatui::widgets::Cell::from(short_id.to_string()),
-            ])
-            .style(row_style)
+            if show_plan {
+                let short_plan = acc.short_plan_label();
+                let plan_cell = ratatui::widgets::Cell::from(short_plan.clone())
+                    .style(plan_badge_style(&short_plan));
+                Row::new(vec![
+                    ratatui::widgets::Cell::from(active_marker),
+                    ratatui::widgets::Cell::from(acc.email.clone()),
+                    plan_cell,
+                    ratatui::widgets::Cell::from(quota_str),
+                    ratatui::widgets::Cell::from(acc.status.clone()),
+                ])
+                .style(row_style)
+            } else {
+                Row::new(vec![
+                    ratatui::widgets::Cell::from(active_marker),
+                    ratatui::widgets::Cell::from(acc.email.clone()),
+                    ratatui::widgets::Cell::from(quota_str),
+                    ratatui::widgets::Cell::from(acc.status.clone()),
+                ])
+                .style(row_style)
+            }
         })
         .collect();
 
@@ -792,30 +815,38 @@ fn render_accounts_table(f: &mut Frame, area: Rect, app: &mut TuiApp) {
         app.accounts.len()
     );
 
-    let table = Table::new(
-        rows,
-        [
+    let widths: Vec<Constraint> = if show_plan {
+        vec![
             Constraint::Length(3),
-            Constraint::Percentage(38),
-            Constraint::Length(16),
-            Constraint::Length(15),
-            Constraint::Length(10),
-        ],
-    )
-    .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(table_title),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    )
-    .highlight_symbol("> ");
+            Constraint::Min(20),
+            Constraint::Length(7),
+            Constraint::Length(23),
+            Constraint::Length(14),
+        ]
+    } else {
+        vec![
+            Constraint::Length(3),
+            Constraint::Min(22),
+            Constraint::Length(23),
+            Constraint::Length(14),
+        ]
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(table_title),
+        )
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("> ");
 
     f.render_stateful_widget(table, area, &mut app.table_state);
 }
@@ -843,43 +874,65 @@ fn render_account_detail(f: &mut Frame, area: Rect, app: &TuiApp) {
     let inner_area = block.inner(area);
     f.render_widget(block, area);
 
+    let show_plan_line = app.current_agent == Agent::Antigravity || acc.plan_name.is_some();
+    let info_height: u16 = if show_plan_line { 5 } else { 4 };
+    let error_height: u16 = if acc.error.is_some() { 3 } else { 0 };
+
     let detail_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
-            Constraint::Min(6),
-            Constraint::Length(3),
+            Constraint::Length(info_height),
+            Constraint::Min(4),
+            Constraint::Length(error_height),
         ])
         .split(inner_area);
 
     let active_badge = if acc.is_active {
-        Span::styled(" [Đang hoạt động]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        Span::styled(
+            " [Đang hoạt động]",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
         Span::styled(" [Chưa kích hoạt]", Style::default().fg(Color::DarkGray))
     };
 
-    let info_text = vec![
-        Line::from(vec![
-            Span::styled("Email: ", Style::default().fg(Color::Cyan)),
-            Span::styled(&acc.email, Style::default().add_modifier(Modifier::BOLD)),
-            active_badge,
-        ]),
-        Line::from(vec![
-            Span::styled("ID: ", Style::default().fg(Color::DarkGray)),
-            Span::raw(&acc.id),
-        ]),
-        Line::from(vec![
-            Span::styled("Kiểm tra lần cuối: ", Style::default().fg(Color::DarkGray)),
-            Span::raw(
-                acc.checked_at
-                    .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-                    .unwrap_or_else(|| "Chưa kiểm tra".to_string()),
-            ),
-        ]),
-    ];
+    let mut info_text = vec![Line::from(vec![
+        Span::styled("Email: ", Style::default().fg(Color::Cyan)),
+        Span::styled(&acc.email, Style::default().add_modifier(Modifier::BOLD)),
+        active_badge,
+    ])];
+
+    if show_plan_line {
+        let plan_display = acc
+            .plan_name
+            .as_deref()
+            .unwrap_or("Chưa xác định");
+        let short_plan = acc.short_plan_label();
+        info_text.push(Line::from(vec![
+            Span::styled("Gói: ", Style::default().fg(Color::Cyan)),
+            Span::styled(plan_display, plan_badge_style(&short_plan)),
+        ]));
+    }
+
+    info_text.push(Line::from(vec![
+        Span::styled("ID: ", Style::default().fg(Color::DarkGray)),
+        Span::raw(&acc.id),
+    ]));
+    info_text.push(Line::from(vec![
+        Span::styled("Kiểm tra lần cuối: ", Style::default().fg(Color::DarkGray)),
+        Span::raw(
+            acc.checked_at
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .unwrap_or_else(|| "Chưa kiểm tra".to_string()),
+        ),
+    ]));
+
     let info_paragraph = Paragraph::new(info_text);
     f.render_widget(info_paragraph, detail_chunks[0]);
 
+    let now = chrono::Utc::now();
     let mut quota_widgets = Vec::new();
     if acc.quota_groups.is_empty() {
         if let Some(quota_val) = acc.quota_percentage {
@@ -890,8 +943,33 @@ fn render_account_detail(f: &mut Frame, area: Rect, app: &TuiApp) {
             ));
         }
     } else {
-        for group in &acc.quota_groups {
-            for bucket in &group.buckets {
+        let mut sorted_groups: Vec<&crate::models::account::QuotaGroupInfo> =
+            acc.quota_groups.iter().collect();
+        sorted_groups.sort_by_key(|g| {
+            let lower = g.name.to_lowercase();
+            if lower.contains("gemini") {
+                0
+            } else if lower.contains("claude") || lower.contains("gpt") {
+                1
+            } else {
+                2
+            }
+        });
+
+        for group in sorted_groups {
+            let mut sorted_buckets: Vec<&crate::models::account::QuotaBucketInfo> =
+                group.buckets.iter().collect();
+            sorted_buckets.sort_by_key(|b| {
+                if b.is_5h() {
+                    0
+                } else if b.is_weekly() {
+                    1
+                } else {
+                    2
+                }
+            });
+
+            for bucket in sorted_buckets {
                 let win_label = if bucket.is_5h() {
                     "5h"
                 } else if bucket.is_weekly() {
@@ -901,7 +979,13 @@ fn render_account_detail(f: &mut Frame, area: Rect, app: &TuiApp) {
                 };
                 let label = format!("{}: {}", group.name, win_label);
                 let pct = bucket.effective_percentage();
-                quota_widgets.push((label, pct, bucket.reset_countdown()));
+                let show_countdown = pct < 100.0 || bucket.is_actively_counting_down_5h(now);
+                let cd = if show_countdown {
+                    bucket.reset_countdown().filter(|s| s != "đã đến giờ")
+                } else {
+                    None
+                };
+                quota_widgets.push((label, pct, cd));
             }
         }
     }
@@ -910,11 +994,12 @@ fn render_account_detail(f: &mut Frame, area: Rect, app: &TuiApp) {
         let no_quota = Paragraph::new("Chưa có thông tin hạn ngạch chi tiết")
             .style(Style::default().fg(Color::DarkGray));
         f.render_widget(no_quota, detail_chunks[1]);
-    } else {
-        let gauge_constraints: Vec<Constraint> = quota_widgets
+    } else if detail_chunks[1].height >= (quota_widgets.len() * 2) as u16 {
+        let mut gauge_constraints: Vec<Constraint> = quota_widgets
             .iter()
             .map(|_| Constraint::Length(2))
             .collect();
+        gauge_constraints.push(Constraint::Min(0));
 
         let gauge_areas = Layout::default()
             .direction(Direction::Vertical)
@@ -922,9 +1007,6 @@ fn render_account_detail(f: &mut Frame, area: Rect, app: &TuiApp) {
             .split(detail_chunks[1]);
 
         for (i, (label, pct, reset_countdown)) in quota_widgets.iter().enumerate() {
-            if i >= gauge_areas.len() {
-                break;
-            }
             let gauge_color = if *pct > 50.0 {
                 Color::Green
             } else if *pct > 20.0 {
@@ -934,10 +1016,8 @@ fn render_account_detail(f: &mut Frame, area: Rect, app: &TuiApp) {
             };
 
             let title_line = match reset_countdown {
-                Some(ref cd) if cd != "đã đến giờ" => {
-                    format!("{} ({:.0}%) - hồi sau {}", label, pct, cd)
-                }
-                _ => format!("{} ({:.0}%)", label, pct),
+                Some(ref cd) => format!("{} ({:.0}%) - hồi sau {}", label, pct, cd),
+                None => format!("{} ({:.0}%)", label, pct),
             };
 
             let gauge = Gauge::default()
@@ -947,6 +1027,35 @@ fn render_account_detail(f: &mut Frame, area: Rect, app: &TuiApp) {
 
             f.render_widget(gauge, gauge_areas[i]);
         }
+    } else {
+        // Khi cửa sổ terminal quá thấp, hiển thị dạng dòng gọn để không bị cắt mất thanh tiến trình
+        let lines: Vec<Line> = quota_widgets
+            .iter()
+            .map(|(label, pct, reset_countdown)| {
+                let pct_color = if *pct > 50.0 {
+                    Color::Green
+                } else if *pct > 20.0 {
+                    Color::Yellow
+                } else {
+                    Color::Red
+                };
+                let mut spans = vec![
+                    Span::raw(format!("{}: ", label)),
+                    Span::styled(
+                        format!("{:.0}%", pct),
+                        Style::default().fg(pct_color).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if let Some(ref cd) = reset_countdown {
+                    spans.push(Span::styled(
+                        format!(" - hồi sau {}", cd),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), detail_chunks[1]);
     }
 
     if let Some(ref err) = acc.error {

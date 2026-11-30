@@ -349,10 +349,29 @@ impl AgentManager {
             .iter_mut()
             .find(|a| a.agent == agent && same_identity(agent, &a.credentials, &current));
         if let Some(account) = found {
-            validate_credentials(agent, &current)?;
-            if account.credentials != current {
-                account.credentials = current;
-                account.next_check = None;
+            if validate_credentials(agent, &current).is_ok() && account.credentials != current {
+                let should_update = if agent == Agent::Claude {
+                    let cur_exp = current["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(0);
+                    let acc_exp = account.credentials["claudeAiOauth"]["expiresAt"]
+                        .as_i64()
+                        .unwrap_or(0);
+                    cur_exp >= acc_exp
+                } else {
+                    true
+                };
+                if should_update {
+                    if agent == Agent::Claude {
+                        let cur_exp = current["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(0);
+                        let acc_exp = account.credentials["claudeAiOauth"]["expiresAt"]
+                            .as_i64()
+                            .unwrap_or(0);
+                        if cur_exp > acc_exp {
+                            account.error = None;
+                        }
+                    }
+                    account.credentials = current;
+                    account.next_check = None;
+                }
             }
             Ok(Some(account.id.clone()))
         } else {
@@ -395,15 +414,31 @@ impl AgentManager {
         validate_credentials(agent, &credentials)?;
         let mut accounts = self.accounts.lock().await;
         let mut next = accounts.clone();
-        if let Some(account) = next
-            .iter_mut()
-            .find(|a| a.agent == agent && same_identity(agent, &a.credentials, &credentials))
-        {
-            account.email = email;
-            account.credentials = credentials;
-            account.next_check = None;
-            account.checked_at = None;
-            account.error = None;
+        if let Some(account) = next.iter_mut().find(|a| {
+            a.agent == agent
+                && (same_identity(agent, &a.credentials, &credentials)
+                    || (email != "claude-local"
+                        && email != "codex-local"
+                        && a.email.eq_ignore_ascii_case(&email)))
+        }) {
+            if !email.is_empty() && email != "claude-local" && email != "codex-local" {
+                account.email = email;
+            }
+            let should_update = if agent == Agent::Claude {
+                let cur_exp = credentials["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(0);
+                let acc_exp = account.credentials["claudeAiOauth"]["expiresAt"]
+                    .as_i64()
+                    .unwrap_or(0);
+                cur_exp >= acc_exp || validate_credentials(agent, &account.credentials).is_err()
+            } else {
+                true
+            };
+            if should_update {
+                account.credentials = credentials;
+                account.next_check = None;
+                account.checked_at = None;
+                account.error = None;
+            }
         } else {
             ensure!(
                 next.iter().filter(|a| a.agent == agent).count() < 100,
@@ -442,19 +477,114 @@ impl AgentManager {
     fn activate(&self, account: &NativeAccount) -> Result<()> {
         self.ensure_file_storage(account.agent)?;
         let path = self.auth_path(account.agent)?;
+        let mut credentials_changed = true;
         if let Some(current) = self.current_credentials(account.agent)? {
             if current == account.credentials {
-                return Ok(());
+                credentials_changed = false;
+            } else if validate_credentials(account.agent, &current).is_ok() {
+                // Only overwrite backup if current has a non-empty token (avoid backing up a wiped empty file)
+                let backup = path.with_extension("aam.bak");
+                secure_file::atomic_write(&backup, &serde_json::to_vec_pretty(&current)?, 0o600)?;
             }
-            // A fixed backup prevents unbounded secret-file accumulation.
-            let backup = path.with_extension("aam.bak");
-            secure_file::atomic_write(&backup, &serde_json::to_vec_pretty(&current)?, 0o600)?;
         }
-        secure_file::atomic_write(
-            &path,
-            &serde_json::to_vec_pretty(&account.credentials)?,
-            0o600,
-        )
+        if credentials_changed {
+            secure_file::atomic_write(
+                &path,
+                &serde_json::to_vec_pretty(&account.credentials)?,
+                0o600,
+            )?;
+        }
+        if account.agent == Agent::Claude {
+            if let Some(home_dir) = self.claude_dir.parent() {
+                let claude_json_path = home_dir.join(".claude.json");
+                if claude_json_path.is_file() {
+                    if let Ok(mut cj) = read_json(&claude_json_path) {
+                        if let Some(obj) = cj.as_object_mut() {
+                            let prefix = account
+                                .email
+                                .split('@')
+                                .next()
+                                .unwrap_or(&account.email)
+                                .to_string();
+                            let org_uuid = account.credentials["organizationUuid"]
+                                .as_str()
+                                .map(|s| s.to_string());
+                            let oauth_acc = obj
+                                .entry("oauthAccount")
+                                .or_insert_with(|| serde_json::json!({}));
+                            if let Some(oa) = oauth_acc.as_object_mut() {
+                                oa.insert(
+                                    "emailAddress".to_string(),
+                                    Value::String(account.email.clone()),
+                                );
+                                if let Some(org) = org_uuid {
+                                    if !org.trim().is_empty() {
+                                        oa.insert(
+                                            "organizationUuid".to_string(),
+                                            Value::String(org),
+                                        );
+                                    }
+                                }
+                                oa.insert("displayName".to_string(), Value::String(prefix.clone()));
+                                oa.insert("fullName".to_string(), Value::String(prefix));
+                                oa.insert(
+                                    "organizationName".to_string(),
+                                    Value::String(format!("{}'s Organization", account.email)),
+                                );
+                            }
+                            if let Ok(bytes) = serde_json::to_vec_pretty(&cj) {
+                                let _ = std::fs::write(&claude_json_path, bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if account.agent == Agent::Codex {
+            self.restart_codex_daemon();
+        }
+        Ok(())
+    }
+
+    fn restart_codex_daemon(&self) {
+        let daemon_dir = self.codex_dir.join("app-server-daemon");
+        let pid_file = daemon_dir.join("daemon.pid");
+        let socket_file = self
+            .codex_dir
+            .join("app-server-control")
+            .join("app-server-control.sock");
+
+        if !pid_file.exists() && !socket_file.exists() && !daemon_dir.join("daemon.lock").exists() {
+            return;
+        }
+
+        let codex_bin = super::codex_login::find_codex_program();
+        let env_path = super::codex_login::enriched_path();
+
+        let mut cmd = std::process::Command::new(codex_bin);
+        cmd.args(["app-server", "daemon", "restart"])
+            .env("PATH", env_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        match cmd.status() {
+            Ok(status) if status.success() => {
+                tracing::info!("[AgentManager] Đã khởi động lại máy chủ nền codex app-server thành công");
+            }
+            Ok(status) => {
+                tracing::warn!(
+                    "[AgentManager] Lệnh restart máy chủ nền codex app-server trả về mã: {}",
+                    status
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[AgentManager] Không thể chạy lệnh restart máy chủ nền codex app-server: {}",
+                    e
+                );
+            }
+        }
     }
 
     pub async fn switch(&self, agent: Agent, id: &str) -> Result<()> {
@@ -738,13 +868,32 @@ fn same_identity(agent: Agent, a: &Value, b: &Value) -> bool {
             "/tokens/access_token",
             "/OPENAI_API_KEY",
         ],
-        Agent::Claude => vec!["/claudeAiOauth/refreshToken", "/claudeAiOauth/accessToken"],
+        Agent::Claude => vec![
+            "/claudeAiOauth/refreshToken",
+            "/claudeAiOauth/accessToken",
+            "/organizationUuid",
+        ],
         Agent::Antigravity => vec![],
     };
-    paths.iter().any(|p| {
+    if paths.iter().any(|p| {
         a.pointer(p)
             .is_some_and(|v| nonempty(v) && Some(v) == b.pointer(p))
-    })
+    }) {
+        return true;
+    }
+    if agent == Agent::Claude {
+        if let (Some(ra), Some(rb)) = (
+            a.pointer("/claudeAiOauth/refreshTokenExpiresAt")
+                .and_then(|v| v.as_i64()),
+            b.pointer("/claudeAiOauth/refreshTokenExpiresAt")
+                .and_then(|v| v.as_i64()),
+        ) {
+            if ra > 0 && rb > 0 && (ra / 1000) == (rb / 1000) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn quota_bucket(window: String, used: f64, reset: Option<i64>) -> Result<QuotaBucketInfo> {

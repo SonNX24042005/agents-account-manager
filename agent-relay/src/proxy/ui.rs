@@ -1225,6 +1225,9 @@ pub fn get_admin_ui_html() -> &'static str {
         const safeEmail = escapeHtml(acc.email);
         const safeId = escapeHtml(acc.id);
         const safeInitials = escapeHtml(acc.email.substring(0, 2).toUpperCase());
+        const planBadgeHtml = acc.plan_name
+          ? `<span class="badge-pill" title="${escapeHtml(acc.plan_name)}">${escapeHtml(acc.plan_name)}</span>`
+          : '';
 
         return `
           <div class="account-card p-4 rounded-xl transition flex flex-col justify-between ${
@@ -1244,7 +1247,10 @@ pub fn get_admin_ui_html() -> &'static str {
                   </div>
                   <div class="min-w-0">
                     <h3 class="font-medium text-xs text-zinc-100 truncate" title="${safeEmail}">${safeEmail}</h3>
-                    <p class="text-[10px] text-zinc-500 font-mono mt-0.5 truncate">id: ${escapeHtml(acc.id.substring(0, 8))}</p>
+                    <div class="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                      ${planBadgeHtml}
+                      <p class="text-[10px] text-zinc-500 font-mono truncate">id: ${escapeHtml(acc.id.substring(0, 8))}</p>
+                    </div>
                   </div>
                 </div>
                 <div class="flex items-center gap-2 flex-shrink-0">
@@ -1276,11 +1282,19 @@ pub fn get_admin_ui_html() -> &'static str {
                       <span>${escapeHtml(g.name)}</span>
                     </div>
                     <div class="space-y-1.5 bg-zinc-950/60 p-2 rounded-lg border border-zinc-800/60">
-                      ${g.buckets.map(b => {
+                      ${[...(g.buckets || [])].sort((a, b) => {
+                        const rank = (w) => {
+                          const u = String(w || '').toUpperCase();
+                          if (u.includes('5H') || u.includes('FIVE') || u.includes('5_HOUR')) return 0;
+                          if (u.includes('WEEK') || u.includes('7D') || u.includes('SEVEN')) return 1;
+                          return 2;
+                        };
+                        return rank(a.window) - rank(b.window);
+                      }).map(b => {
                         let pct = Number.isFinite(b.remaining_percentage)
                           ? Math.max(0, Math.min(100, Math.round(b.remaining_percentage)))
                           : 0;
-                        const resetInfo = getResetDisplay(b.reset_time, b.window);
+                        const resetInfo = getResetDisplay(b.reset_time, b.window, pct);
                         const stale = resetInfo.isExpired || (selectedAgent !== 'antigravity' && acc.quota_stale);
 
                         const winUpper = String(b.window || '').toUpperCase();
@@ -1375,7 +1389,7 @@ pub fn get_admin_ui_html() -> &'static str {
       }
     }
 
-    function getResetDisplay(resetTimeStr, window) {
+    function getResetDisplay(resetTimeStr, window, remainingPct) {
       const winUpper = String(window || '').toUpperCase();
       const is5h = winUpper.includes('5H') || winUpper.includes('FIVE');
       const isWeekly = winUpper.includes('WEEK') || winUpper.includes('7D') || winUpper.includes('SEVEN');
@@ -1398,6 +1412,16 @@ pub fn get_admin_ui_html() -> &'static str {
             text: 'Đã đến giờ đặt lại · chờ quota mới',
             isExpired: true
           };
+        }
+
+        // Bỏ qua mốc giả trôi theo thời gian thực khi quota còn đầy 100% và chưa bắt đầu đếm ngược
+        if (remainingPct >= 100) {
+          if (is5h && diffMs >= (5 * 60 - 1) * 60 * 1000) {
+            return { text: 'Chu kỳ: 5 giờ (đầy đủ)', isExpired: false };
+          }
+          if (isWeekly && diffMs >= (7 * 24 - 1) * 60 * 60 * 1000) {
+            return { text: 'Chu kỳ: 7 ngày (đầy đủ)', isExpired: false };
+          }
         }
 
         const diffMinutesTotal = Math.floor(diffMs / (1000 * 60));
