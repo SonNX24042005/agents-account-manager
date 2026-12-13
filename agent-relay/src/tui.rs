@@ -54,6 +54,7 @@ pub struct TuiApp {
     settings: Option<SelectionFlagsDto>,
     status_msg: Option<(String, Instant, bool)>, // (text, time, is_error)
     active_modal: Option<ActiveModal>,
+    pending_switch: bool, // chuyển tài khoản sau khi đã vẽ trạng thái chờ
     should_quit: bool,
 }
 
@@ -74,6 +75,7 @@ impl TuiApp {
                 false,
             )),
             active_modal: None,
+            pending_switch: false,
             should_quit: false,
         }
     }
@@ -151,14 +153,34 @@ impl TuiApp {
         }
     }
 
+    /// Daemon Codex có thể mất vài giây để khởi động lại, nên vẽ trạng thái chờ trước khi chuyển.
+    pub fn request_switch(&mut self) {
+        let Some(acc) = self.table_state.selected().and_then(|idx| self.accounts.get(idx)) else {
+            return;
+        };
+        let text = format!("Đang chuyển sang tài khoản {}...", acc.email);
+        self.set_status(text, false);
+        self.pending_switch = true;
+    }
+
     pub async fn switch_selected_account(&mut self) {
         let Some(idx) = self.table_state.selected() else { return; };
         let Some(acc) = self.accounts.get(idx).cloned() else { return; };
 
-        self.set_status(format!("Đang chuyển sang tài khoản {}...", acc.email), false);
         match self.client.switch_account(self.current_agent, &acc.id).await {
-            Ok(()) => {
-                self.set_status(format!("✓ Đã chuyển sang tài khoản {}", acc.email), false);
+            Ok(outcome) => {
+                let mut text = format!("✓ Đã chuyển sang tài khoản {}", acc.email);
+                // Thanh trạng thái chỉ có một dòng, ưu tiên cảnh báo hơn thông báo thường.
+                let notes = if outcome.warnings.is_empty() {
+                    outcome.message.into_iter().collect()
+                } else {
+                    outcome.warnings
+                };
+                for note in notes {
+                    text.push_str(" • ");
+                    text.push_str(&note);
+                }
+                self.set_status(text, false);
                 self.fetch_data().await;
             }
             Err(e) => {
@@ -289,6 +311,11 @@ pub async fn run_tui() -> Result<()> {
 
     while !app.should_quit {
         terminal.draw(|f| render_tui(f, &mut app))?;
+
+        if std::mem::take(&mut app.pending_switch) {
+            app.switch_selected_account().await;
+            continue;
+        }
 
         tokio::select! {
             _ = refresh_interval.tick() => {
@@ -586,7 +613,7 @@ async fn handle_key_event(app: &mut TuiApp, key_code: KeyCode, modifiers: KeyMod
             }
         }
         KeyCode::Enter | KeyCode::Char('s') => {
-            app.switch_selected_account().await;
+            app.request_switch();
         }
         KeyCode::Char('+') | KeyCode::Char('n') => {
             app.active_modal = Some(ActiveModal::AddMenu);

@@ -1351,6 +1351,9 @@ pub fn get_admin_ui_html() -> &'static str {
     }
 
     async function switchAccount(accountId) {
+      // Daemon Codex có thể mất vài giây để khởi động lại; khóa nút để không gửi yêu cầu trùng.
+      const buttons = [...document.querySelectorAll('.switch-account-btn:not(:disabled)')];
+      buttons.forEach(button => { button.disabled = true; });
       try {
         const res = await apiFetch(selectedAgent === 'antigravity' ? '/api/accounts/switch' : '/api/agents/switch', {
           method: 'POST',
@@ -1360,11 +1363,16 @@ pub fn get_admin_ui_html() -> &'static str {
         const data = await res.json();
         if (res.ok) {
           fetchAccounts();
+          if (data.warnings?.length) {
+            alert(data.warnings.join('\n\n'));
+          }
         } else {
           alert('Lỗi: ' + data.error);
         }
       } catch (e) {
         alert('Lỗi kết nối: ' + e.message);
+      } finally {
+        buttons.forEach(button => { button.disabled = false; });
       }
     }
 

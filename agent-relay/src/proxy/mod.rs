@@ -1,3 +1,4 @@
+pub mod codex_daemon;
 pub mod codex_login;
 pub mod agents;
 pub mod selection;

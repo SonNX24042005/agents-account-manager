@@ -255,6 +255,15 @@ pub struct OAuthStatusDto {
     pub message: Option<String>,
 }
 
+/// Thông tin kèm theo khi chuyển tài khoản thành công.
+#[derive(Debug, Default, Deserialize)]
+pub struct SwitchOutcomeDto {
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     port: u16,
@@ -468,7 +477,7 @@ impl ApiClient {
         Ok(all)
     }
 
-    pub async fn switch_account(&self, agent: Agent, account_id: &str) -> Result<()> {
+    pub async fn switch_account(&self, agent: Agent, account_id: &str) -> Result<SwitchOutcomeDto> {
         self.ensure_service_ready().await?;
         let (endpoint, payload) = match agent {
             Agent::Antigravity => (
@@ -493,6 +502,8 @@ impl ApiClient {
             .post(&endpoint)
             .bearer_auth(&self.master_key)
             .json(&payload)
+            // Daemon Codex đang bận có thể cần lâu hơn thời gian chờ mặc định để khởi động lại.
+            .timeout(Duration::from_secs(60))
             .send()
             .await
             .context("Không thể kết nối đến máy chủ")?;
@@ -502,7 +513,11 @@ impl ApiClient {
             let msg = error_val["error"].as_str().unwrap_or("Chuyển tài khoản thất bại");
             bail!("{}", msg);
         }
-        Ok(())
+        // Antigravity trả về nội dung khác và không có gì thêm để báo.
+        if agent == Agent::Antigravity {
+            return Ok(SwitchOutcomeDto::default());
+        }
+        Ok(res.json().await.unwrap_or_default())
     }
 
     pub async fn delete_account(&self, agent: Agent, account_id: &str) -> Result<()> {
@@ -649,13 +664,18 @@ impl ApiClient {
                     });
 
                 if let Some(best_acc) = best {
-                    self.switch_account(native, &best_acc.id).await?;
-                    Ok(format!(
+                    let outcome = self.switch_account(native, &best_acc.id).await?;
+                    let mut text = format!(
                         "Đã chuyển sang tài khoản {} ({}) có hạn ngạch cao nhất ({:.0}%)",
                         best_acc.email,
                         agent_str,
                         best_acc.quota_percentage.unwrap_or(0.0)
-                    ))
+                    );
+                    for note in outcome.message.iter().chain(&outcome.warnings) {
+                        text.push_str(". ");
+                        text.push_str(note.trim_end_matches('.'));
+                    }
+                    Ok(text)
                 } else {
                     bail!("Không tìm thấy tài khoản {} khả dụng để tự động chọn", agent_str);
                 }

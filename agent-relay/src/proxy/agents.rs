@@ -1,3 +1,4 @@
+use super::codex_daemon::{AppliedLogin, LoginChange, SwitchReport};
 use super::selection::{Agent, SelectionSettings};
 use crate::models::account::{QuotaBucketInfo, QuotaGroupInfo};
 use crate::storage::secure_file;
@@ -11,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -243,6 +244,7 @@ pub struct AgentManager {
     accounts: Mutex<Vec<NativeAccount>>,
     settings: Arc<SelectionSettings>,
     refresh_gate: Mutex<()>,
+    applied_codex_login: AppliedLogin,
 }
 
 impl AgentManager {
@@ -291,6 +293,7 @@ impl AgentManager {
             accounts: Mutex::new(accounts),
             settings,
             refresh_gate: Mutex::new(()),
+            applied_codex_login: AppliedLogin::default(),
         })
     }
 
@@ -474,7 +477,8 @@ impl AgentManager {
         Ok(())
     }
 
-    fn activate(&self, account: &NativeAccount) -> Result<()> {
+    /// Ghi đăng nhập của tài khoản; trả về `false` nếu tài khoản này vốn đang được dùng.
+    fn activate(&self, account: &NativeAccount) -> Result<bool> {
         self.ensure_file_storage(account.agent)?;
         let path = self.auth_path(account.agent)?;
         let mut credentials_changed = true;
@@ -540,62 +544,51 @@ impl AgentManager {
                 }
             }
         }
-        if account.agent == Agent::Codex {
-            self.restart_codex_daemon();
-        }
-        Ok(())
+        Ok(credentials_changed)
     }
 
-    fn restart_codex_daemon(&self) {
-        let daemon_dir = self.codex_dir.join("app-server-daemon");
-        let pid_file = daemon_dir.join("daemon.pid");
-        let socket_file = self
-            .codex_dir
-            .join("app-server-control")
-            .join("app-server-control.sock");
-
-        if !pid_file.exists() && !socket_file.exists() && !daemon_dir.join("daemon.lock").exists() {
-            return;
+    /// Áp dụng đăng nhập Codex vừa ghi cho các tiến trình đang chạy. Phải gọi sau khi đã nhả khóa
+    /// `accounts` vì daemon có thể mất vài giây để khởi động lại.
+    fn apply_codex_login(
+        &self,
+        switched: bool,
+        interrupt_turns: bool,
+    ) -> tokio::task::JoinHandle<SwitchReport> {
+        // `activate` sao lưu đăng nhập cũ ở mỗi lần đổi, nên khi chọn lại tài khoản đang dùng,
+        // thời điểm của bản sao lưu cho biết daemon hiện tại có khởi động sau lần đổi đó không.
+        let written_at = if switched {
+            Some(SystemTime::now())
+        } else {
+            std::fs::metadata(self.codex_dir.join("auth.aam.bak"))
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        LoginChange {
+            codex_dir: self.codex_dir.clone(),
+            written_at,
+            switched,
+            interrupt_turns,
         }
-
-        let codex_bin = super::codex_login::find_codex_program();
-        let env_path = super::codex_login::enriched_path();
-
-        let mut cmd = std::process::Command::new(codex_bin);
-        cmd.args(["app-server", "daemon", "restart"])
-            .env("PATH", env_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-
-        match cmd.status() {
-            Ok(status) if status.success() => {
-                tracing::info!("[AgentManager] Đã khởi động lại máy chủ nền codex app-server thành công");
-            }
-            Ok(status) => {
-                tracing::warn!(
-                    "[AgentManager] Lệnh restart máy chủ nền codex app-server trả về mã: {}",
-                    status
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "[AgentManager] Không thể chạy lệnh restart máy chủ nền codex app-server: {}",
-                    e
-                );
-            }
-        }
+        .apply(self.applied_codex_login.clone())
     }
 
-    pub async fn switch(&self, agent: Agent, id: &str) -> Result<()> {
-        let mut accounts = self.accounts.lock().await;
-        self.sync_current(agent, &mut accounts)?;
-        self.save(&accounts)?;
-        let account = accounts
-            .iter()
-            .find(|a| a.agent == agent && a.id == id)
-            .context("Không tìm thấy tài khoản của agent này")?;
-        self.activate(account)
+    pub async fn switch(&self, agent: Agent, id: &str) -> Result<SwitchReport> {
+        let switched = {
+            let mut accounts = self.accounts.lock().await;
+            self.sync_current(agent, &mut accounts)?;
+            self.save(&accounts)?;
+            let account = accounts
+                .iter()
+                .find(|a| a.agent == agent && a.id == id)
+                .context("Không tìm thấy tài khoản của agent này")?;
+            self.activate(account)?
+        };
+        if agent != Agent::Codex {
+            return Ok(SwitchReport::default());
+        }
+        self.apply_codex_login(switched, true)
+            .await
+            .context("Đã đổi tài khoản nhưng không khởi động lại được daemon Codex")
     }
 
     pub async fn auto_select(&self, agent: Agent) -> Result<()> {
@@ -624,7 +617,11 @@ impl AgentManager {
             });
         if let Some(best) = best {
             if active.as_ref() != Some(&best.id) {
-                self.activate(best)?;
+                let switched = self.activate(best)?;
+                if agent == Agent::Codex {
+                    // Người dùng không chủ động chuyển nên để Codex chờ lượt đang chạy xong.
+                    self.apply_codex_login(switched, false);
+                }
             }
         }
         Ok(())

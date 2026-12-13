@@ -460,12 +460,22 @@ async fn handle_native_switch(
     State(state): State<AppState>,
     Json(payload): Json<NativeAccountRequest>,
 ) -> Response {
-    agent_result(
-        state
-            .agents
-            .switch(payload.agent, &payload.account_id)
-            .await,
-    )
+    match state
+        .agents
+        .switch(payload.agent, &payload.account_id)
+        .await
+    {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "message": report.message,
+                "warnings": report.warnings,
+            })),
+        )
+            .into_response(),
+        Err(e) => agent_result(Err(e)),
+    }
 }
 
 async fn handle_native_delete(

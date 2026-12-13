@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "agent-relay"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -27,6 +27,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "keyring",
+ "libc",
  "rand 0.8.7",
  "ratatui",
  "reqwest",

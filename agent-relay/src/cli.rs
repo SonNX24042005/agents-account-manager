@@ -1933,22 +1933,18 @@ fi
         };
 
         let matched = Self::find_account(&accounts, &target)?;
-        client.switch_account(matched.agent, &matched.id).await?;
+        let outcome = client.switch_account(matched.agent, &matched.id).await?;
         println!(
             "{} Đã chuyển sang tài khoản {} ({}) thành công.",
             "✓".green().bold(),
             matched.email.as_str().white().bold(),
             matched.agent.name().cyan()
         );
-        if matched.agent == Agent::Codex {
-            println!(
-                "{} Lưu ý: Máy chủ nền Codex đã được khởi động lại để áp dụng tài khoản mới.",
-                "•".cyan()
-            );
-            println!(
-                "{} Nếu đang mở phiên Codex CLI, vui lòng thoát và mở lại để kết nối tài khoản mới.",
-                "•".cyan()
-            );
+        if let Some(message) = outcome.message {
+            println!("{} {}", "•".cyan(), message);
+        }
+        for warning in outcome.warnings {
+            println!("{} {}", "!".yellow().bold(), warning);
         }
         Ok(())
     }

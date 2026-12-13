@@ -173,6 +173,8 @@ Clean, modular command syntax scoped to individual agents (`agy`, `codex`, `clau
   aam codex delete 1          # Delete account #1
   ```
 
+  After a switch, `aam` restarts the Codex background daemon so open terminal sessions pick up the new account. A busy daemon gets about 5 seconds before it is forced to restart, which interrupts the running turn. Codex processes that do not use the daemon (VS Code, Codex desktop, `codex exec`) keep the old account until you reopen them; on Linux, `aam` lists them.
+
 - **Claude Code account management (`aam claude`):**
   ```bash
   aam claude                  # Quickly inspect Claude accounts

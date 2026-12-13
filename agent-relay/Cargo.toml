@@ -1,6 +1,6 @@
 [package]
 name = "agent-relay"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 description = "High-performance local AI relay server & account manager for AI coding agents"
 authors = ["Samer <samer@local>"]
@@ -29,6 +29,10 @@ sha2 = "0.10"
 subtle = "2.6"
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "2.3", features = ["linux-secret-service"] }
 

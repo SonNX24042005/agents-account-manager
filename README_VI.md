@@ -173,6 +173,8 @@ Tổ chức lệnh gọn gàng, rõ ràng theo từng agent với các bí danh 
   aam codex delete 1          # Xóa tài khoản #1 của Codex
   ```
 
+  Sau khi chuyển tài khoản, `aam` khởi động lại daemon nền của Codex để các phiên terminal đang mở dùng tài khoản mới. Nếu daemon đang bận, `aam` chờ khoảng 5 giây rồi ép khởi động lại, khi đó lượt đang chạy sẽ bị ngắt. Các tiến trình Codex không đi qua daemon (VS Code, Codex desktop, `codex exec`) vẫn giữ tài khoản cũ cho tới khi bạn mở lại; trên Linux, `aam` sẽ liệt kê chúng.
+
 - **Quản lý tài khoản Claude Code (`aam claude`):**
   ```bash
   aam claude                  # Xem nhanh danh sách tài khoản Claude
