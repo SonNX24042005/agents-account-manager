@@ -323,6 +323,7 @@ impl WarmupService {
             .header("Content-Type", "application/json")
             .header("anthropic-version", "2023-06-01")
             .header("anthropic-beta", "oauth-2025-04-20")
+            .header("User-Agent", super::agents::CLAUDE_CODE_USER_AGENT)
             .timeout(std::time::Duration::from_secs(10))
             .json(&payload)
             .send()

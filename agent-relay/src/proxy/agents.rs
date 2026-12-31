@@ -23,6 +23,7 @@ const MAX_JSON: usize = 256 * 1024;
 const FRESH_SECONDS: i64 = 600;
 const QUOTA_POLL_SECONDS: i64 = 300;
 const RESET_RETRY_SECONDS: i64 = 30;
+pub(super) const CLAUDE_CODE_USER_AGENT: &str = "claude-code/2.1.358";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -510,8 +511,9 @@ impl AgentManager {
                                 .next()
                                 .unwrap_or(&account.email)
                                 .to_string();
-                            let org_uuid = account.credentials["organizationUuid"]
-                                .as_str()
+                            let org_uuid = claude_org_uuid(&account.credentials)
+                                .map(|s| s.to_string());
+                            let acc_uuid = claude_account_uuid(&account.credentials)
                                 .map(|s| s.to_string());
                             let oauth_acc = obj
                                 .entry("oauthAccount")
@@ -521,13 +523,17 @@ impl AgentManager {
                                     "emailAddress".to_string(),
                                     Value::String(account.email.clone()),
                                 );
+                                if let Some(acc_id) = acc_uuid {
+                                    oa.insert(
+                                        "accountUuid".to_string(),
+                                        Value::String(acc_id),
+                                    );
+                                }
                                 if let Some(org) = org_uuid {
-                                    if !org.trim().is_empty() {
-                                        oa.insert(
-                                            "organizationUuid".to_string(),
-                                            Value::String(org),
-                                        );
-                                    }
+                                    oa.insert(
+                                        "organizationUuid".to_string(),
+                                        Value::String(org),
+                                    );
                                 }
                                 oa.insert("displayName".to_string(), Value::String(prefix.clone()));
                                 oa.insert("fullName".to_string(), Value::String(prefix));
@@ -853,10 +859,37 @@ fn codex_identity(value: &Value) -> Option<String> {
     ))
 }
 
+fn claude_account_uuid(value: &Value) -> Option<&str> {
+    value
+        .pointer("/claudeAiOauth/accountUuid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn claude_org_uuid(value: &Value) -> Option<&str> {
+    value
+        .pointer("/claudeAiOauth/organizationUuid")
+        .or_else(|| value.pointer("/organizationUuid"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn same_identity(agent: Agent, a: &Value, b: &Value) -> bool {
     if agent == Agent::Codex {
         if let (Some(a), Some(b)) = (codex_identity(a), codex_identity(b)) {
             return a == b;
+        }
+    }
+    if agent == Agent::Claude {
+        if let (Some(acc_a), Some(acc_b)) = (claude_account_uuid(a), claude_account_uuid(b)) {
+            return acc_a == acc_b;
+        }
+        if let (Some(org_a), Some(org_b)) = (claude_org_uuid(a), claude_org_uuid(b)) {
+            if org_a == org_b {
+                return true;
+            }
         }
     }
     let paths = match agent {
@@ -868,7 +901,6 @@ fn same_identity(agent: Agent, a: &Value, b: &Value) -> bool {
         Agent::Claude => vec![
             "/claudeAiOauth/refreshToken",
             "/claudeAiOauth/accessToken",
-            "/organizationUuid",
         ],
         Agent::Antigravity => vec![],
     };
@@ -980,6 +1012,105 @@ impl std::fmt::Display for QuotaRetry {
 }
 impl std::error::Error for QuotaRetry {}
 
+async fn read_bounded_bytes(response: reqwest::Response) -> Result<Vec<u8>> {
+    let mut bytes = vec![];
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| anyhow!("Lỗi đọc phản hồi Claude"))?;
+        ensure!(
+            bytes.len() + chunk.len() <= MAX_JSON,
+            "Phản hồi quota quá lớn"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn fetch_claude_profile(client: &reqwest::Client, access_token: &str) -> Option<Value> {
+    let response = client
+        .get("https://api.anthropic.com/api/oauth/profile")
+        .timeout(Duration::from_secs(10))
+        .bearer_auth(access_token)
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", CLAUDE_CODE_USER_AGENT)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = read_bounded_bytes(response).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn is_claude_free_or_canceled(profile: &Value) -> bool {
+    let org = &profile["organization"];
+    let org_type = org["organization_type"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let sub_status = org["subscription_status"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let billing_type = org["billing_type"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_paid = profile["account"]["has_claude_pro"]
+        .as_bool()
+        .unwrap_or(false)
+        || profile["account"]["has_claude_max"]
+            .as_bool()
+            .unwrap_or(false);
+    org_type == "claude_free"
+        || sub_status == "canceled"
+        || (!has_paid && billing_type == "none")
+}
+
+fn classify_claude_usage_error(
+    status: reqwest::StatusCode,
+    body: &[u8],
+    profile: Option<&Value>,
+) -> anyhow::Error {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return anyhow!(
+            "Phiên Claude không còn hợp lệ (HTTP 401); đăng nhập lại trong Claude rồi nhập lại tài khoản"
+        );
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let parsed: Option<Value> = serde_json::from_slice(body).ok();
+        let error_code = parsed
+            .as_ref()
+            .and_then(|v| v.pointer("/error/details/error_code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let message = parsed
+            .as_ref()
+            .and_then(|v| v.pointer("/error/message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let oauth_disallowed = error_code == "oauth_not_allowed_for_organization"
+            || message.contains("oauth authentication is currently not allowed for this organization");
+        if oauth_disallowed {
+            if profile.is_some_and(is_claude_free_or_canceled) {
+                return anyhow!(
+                    "Tài khoản Claude không có gói thuê bao hoạt động (gói free/đã hủy, HTTP 403)"
+                );
+            }
+            return anyhow!(
+                "Tổ chức Claude không cho phép xác thực OAuth đọc quota (HTTP 403)"
+            );
+        }
+    }
+    anyhow!(
+        "Không đọc được quota Claude (HTTP {}); sẽ thử lại sau 5 phút",
+        status.as_u16()
+    )
+}
+
 async fn fetch_claude_quota(
     client: &reqwest::Client,
     credentials: &Value,
@@ -991,19 +1122,21 @@ async fn fetch_claude_quota(
             .is_some_and(|t| t > Utc::now().timestamp_millis()),
         "Phiên Claude hết hạn; đăng nhập lại trong Claude rồi nhập lại tài khoản"
     );
+    let access_token = oauth["accessToken"]
+        .as_str()
+        .context("Thiếu token Claude")?;
     let response = client
         .get("https://api.anthropic.com/api/oauth/usage")
         .timeout(Duration::from_secs(20))
-        .bearer_auth(
-            oauth["accessToken"]
-                .as_str()
-                .context("Thiếu token Claude")?,
-        )
+        .bearer_auth(access_token)
         .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", CLAUDE_CODE_USER_AGENT)
+        .header("Accept", "application/json")
         .send()
         .await
         .map_err(|_| anyhow!("Không kết nối được dịch vụ quota Claude"))?;
-    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+    let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry = response
             .headers()
             .get("retry-after")
@@ -1019,20 +1152,14 @@ async fn fetch_claude_quota(
             .clamp(300, 86400);
         return Err(QuotaRetry(retry).into());
     }
-    ensure!(
-        response.status().is_success(),
-        "Không đọc được quota Claude (HTTP {}); sẽ thử lại sau 5 phút",
-        response.status().as_u16()
-    );
-    let mut bytes = vec![];
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| anyhow!("Lỗi đọc quota Claude"))?;
-        ensure!(
-            bytes.len() + chunk.len() <= MAX_JSON,
-            "Phản hồi quota quá lớn"
-        );
-        bytes.extend_from_slice(&chunk);
+    let bytes = read_bounded_bytes(response).await?;
+    if !status.is_success() {
+        let profile = if status == reqwest::StatusCode::FORBIDDEN {
+            fetch_claude_profile(client, access_token).await
+        } else {
+            None
+        };
+        return Err(classify_claude_usage_error(status, &bytes, profile.as_ref()));
     }
     parse_claude_quota(&serde_json::from_slice(&bytes).context("Quota Claude không phải JSON")?)
 }
@@ -1867,5 +1994,114 @@ mod tests {
             used_groups[0].buckets[0].reset_time,
             Some(shifted_reset.to_rfc3339())
         );
+    }
+
+    #[test]
+    fn claude_identity_prefers_account_uuid_and_oauth_org_uuid() {
+        let a = json!({
+            "organizationUuid": "stale-shared-org",
+            "claudeAiOauth": {
+                "accessToken": "tok-a",
+                "refreshToken": "rt-a",
+                "expiresAt": 2000000000000_i64,
+                "accountUuid": "acc-1",
+                "organizationUuid": "org-1"
+            }
+        });
+        let b = json!({
+            "organizationUuid": "stale-shared-org",
+            "claudeAiOauth": {
+                "accessToken": "tok-b",
+                "refreshToken": "rt-b",
+                "expiresAt": 2000000000000_i64,
+                "accountUuid": "acc-2",
+                "organizationUuid": "org-2"
+            }
+        });
+        let a_rotated = json!({
+            "claudeAiOauth": {
+                "accessToken": "tok-a-new",
+                "refreshToken": "rt-a-new",
+                "expiresAt": 2000000005000_i64,
+                "accountUuid": "acc-1",
+                "organizationUuid": "org-1"
+            }
+        });
+        assert!(!same_identity(Agent::Claude, &a, &b));
+        assert!(same_identity(Agent::Claude, &a, &a_rotated));
+        assert_eq!(claude_org_uuid(&a), Some("org-1"));
+        assert_eq!(claude_account_uuid(&a), Some("acc-1"));
+    }
+
+    #[test]
+    fn claude_usage_error_classification_handles_canceled_free_and_401() {
+        let body_403 = br#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}"#;
+        let free_profile = json!({
+            "account": { "has_claude_pro": false, "has_claude_max": false },
+            "organization": {
+                "organization_type": "claude_free",
+                "subscription_status": "canceled",
+                "billing_type": "none"
+            }
+        });
+        let free_err = classify_claude_usage_error(
+            reqwest::StatusCode::FORBIDDEN,
+            body_403,
+            Some(&free_profile),
+        );
+        assert!(free_err.to_string().contains("gói free/đã hủy"));
+        assert!(free_err.to_string().contains("HTTP 403"));
+
+        let team_profile = json!({
+            "account": { "has_claude_pro": true, "has_claude_max": false },
+            "organization": {
+                "organization_type": "claude_team",
+                "subscription_status": "active",
+                "billing_type": "stripe_subscription"
+            }
+        });
+        let team_err = classify_claude_usage_error(
+            reqwest::StatusCode::FORBIDDEN,
+            body_403,
+            Some(&team_profile),
+        );
+        assert!(team_err.to_string().contains("không cho phép xác thực OAuth"));
+        assert!(team_err.to_string().contains("HTTP 403"));
+
+        let unauth_err = classify_claude_usage_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            b"secret-token-leak",
+            None,
+        );
+        assert!(unauth_err.to_string().contains("HTTP 401"));
+        assert!(unauth_err.to_string().contains("đăng nhập lại"));
+        assert!(!unauth_err.to_string().contains("secret-token-leak"));
+    }
+
+    #[tokio::test]
+    async fn claude_activate_writes_oauth_org_and_account_uuid_to_claude_json() {
+        let f = Fixture::new();
+        let claude_json = f.manager.claude_dir.parent().unwrap().join(".claude.json");
+        std::fs::write(&claude_json, "{}").unwrap();
+        let creds = json!({
+            "organizationUuid": "stale-top-org",
+            "claudeAiOauth": {
+                "accessToken": "tok-claude",
+                "refreshToken": "rt-claude",
+                "expiresAt": Utc::now().timestamp_millis() + 3600000,
+                "accountUuid": "acc-real",
+                "organizationUuid": "org-real"
+            }
+        });
+        f.manager
+            .import(Agent::Claude, "user@example.com".into(), Some(creds))
+            .await
+            .unwrap();
+        let list = f.manager.list(Agent::Claude).await.unwrap();
+        f.manager.switch(Agent::Claude, &list[0].id).await.unwrap();
+        let cj = read_json(&claude_json).unwrap();
+        assert_eq!(cj["oauthAccount"]["emailAddress"], "user@example.com");
+        assert_eq!(cj["oauthAccount"]["organizationUuid"], "org-real");
+        assert_eq!(cj["oauthAccount"]["accountUuid"], "acc-real");
     }
 }
